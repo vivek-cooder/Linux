@@ -8,3 +8,4 @@ coverage/
 !.env.example
 cloud_home/
 .workstation-gate.json
+.cache/

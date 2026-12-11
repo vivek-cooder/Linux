@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nimbuslinux-workstation
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PUPPETEER_CACHE_DIR
+        value: /app/.cache/puppeteer

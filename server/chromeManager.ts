@@ -1,4 +1,6 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import puppeteer, { type Browser, type KeyInput, type Page } from 'puppeteer';
 import { ensureCloudHome, resolveWorkspacePath } from './linuxManager.ts';
@@ -127,6 +129,117 @@ async function createManagedTab(initialUrl?: string): Promise<ManagedTab> {
   return tab;
 }
 
+let installingPromise: Promise<void> | null = null;
+
+function findBinaryInDir(dir: string, depth = 0): string | null {
+  if (depth > 5 || !fs.existsSync(dir)) return null;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isFile() && (entry.name === 'chrome' || entry.name === 'chrome.exe')) {
+      return full;
+    }
+    if (entry.isDirectory()) {
+      const nested = findBinaryInDir(full, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+async function findExistingChrome(): Promise<string | null> {
+  const envPath = process.env.PUPPETEER_EXECUTABLE_PATH;
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  try {
+    const pptrPath = await Promise.resolve(puppeteer.executablePath());
+    if (pptrPath && fs.existsSync(pptrPath)) {
+      return pptrPath;
+    }
+  } catch {
+    // Ignore if default cache path doesn't resolve
+  }
+
+  const cacheDirs = [
+    process.env.PUPPETEER_CACHE_DIR,
+    path.resolve(process.cwd(), '.cache', 'puppeteer'),
+    path.join(os.homedir(), '.cache', 'puppeteer'),
+    '/opt/render/.cache/puppeteer',
+  ].filter((d): d is string => Boolean(d));
+
+  for (const dir of cacheDirs) {
+    const found = findBinaryInDir(dir);
+    if (found) return found;
+  }
+
+  const systemPaths = [
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ];
+  for (const bin of systemPaths) {
+    if (fs.existsSync(bin)) {
+      return bin;
+    }
+  }
+
+  return null;
+}
+
+async function ensureChromeInstalled(): Promise<string> {
+  const existing = await findExistingChrome();
+  if (existing) return existing;
+
+  if (!installingPromise) {
+    const targetCache =
+      process.env.PUPPETEER_CACHE_DIR || path.resolve(process.cwd(), '.cache', 'puppeteer');
+    fs.mkdirSync(targetCache, { recursive: true });
+    pushConsole('system', 'Chrome binary missing — downloading Chrome for Puppeteer...');
+
+    installingPromise = new Promise<void>((resolve, reject) => {
+      const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+      const child = spawn(npxCmd, ['puppeteer', 'browsers', 'install', 'chrome'], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PUPPETEER_CACHE_DIR: targetCache,
+        },
+      });
+      let errOut = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        errOut += chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`Automatic Chrome install failed (exit ${code}): ${errOut.slice(-400)}`));
+        }
+      });
+    }).finally(() => {
+      installingPromise = null;
+    });
+  }
+
+  await installingPromise;
+  const installed = await findExistingChrome();
+  if (!installed) {
+    throw new Error(
+      'Chrome could not be found after installation. Ensure Docker runtime or run "npx puppeteer browsers install chrome".'
+    );
+  }
+  return installed;
+}
+
 export async function launchChrome(): Promise<void> {
   if (browser && browser.connected) {
     if (tabs.length === 0) {
@@ -140,16 +253,20 @@ export async function launchChrome(): Promise<void> {
     return;
   }
 
-  launchingPromise = puppeteer.launch({
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--window-size=1280,800',
-    ],
-  });
+  launchingPromise = (async () => {
+    const executablePath = await ensureChromeInstalled();
+    return puppeteer.launch({
+      headless: true,
+      executablePath,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--window-size=1280,800',
+      ],
+    });
+  })();
 
   try {
     browser = await launchingPromise;
