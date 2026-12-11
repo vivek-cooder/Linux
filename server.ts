@@ -296,7 +296,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/chrome/launch', requireWorkstationAuth, async (_req: AuthenticatedRequest, res: Response) => {
     try {
-      await launchChrome();
+      await launchChrome(true);
       const chrome = await getChromeStatus();
       const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
       res.json({ chrome, frameBase64 });

@@ -150,12 +150,35 @@ function pushConsole(level: string, text: string): void {
   }
 }
 
+export const DEFAULT_SEARCH_HOME = 'https://duckduckgo.com';
+
+function looksLikeHostOrDomain(input: string): boolean {
+  if (/\s/.test(input)) return false;
+  if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(input)) {
+    return true;
+  }
+  const hostPart = input.split('/')[0].split('?')[0].split('#')[0];
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/i.test(hostPart);
+}
+
 export function validateBrowserUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    throw new Error('URL cannot be empty.');
+    throw new Error('Enter a search query or URL.');
   }
-  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+  let normalized: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    normalized = trimmed;
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    throw new Error('Only http:// and https:// URLs are permitted.');
+  } else if (looksLikeHostOrDomain(trimmed)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(trimmed);
+    normalized = `${isLocal ? 'http' : 'https'}://${trimmed}`;
+  } else {
+    normalized = `${DEFAULT_SEARCH_HOME}/?q=${encodeURIComponent(trimmed)}`;
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(normalized);
@@ -355,7 +378,7 @@ async function ensureChromeInstalled(): Promise<string> {
   return installed;
 }
 
-export async function launchChrome(): Promise<void> {
+export async function launchChrome(openDefaultHome = false): Promise<void> {
   if (browser && browser.connected && tabs.length > 0) {
     return;
   }
@@ -439,29 +462,40 @@ export async function launchChrome(): Promise<void> {
         }
 
         if (tabs.length === 0) {
-          await createManagedTab();
+          await createManagedTab(openDefaultHome ? DEFAULT_SEARCH_HOME : undefined);
         } else {
           activeTabId = tabs[0].id;
-          await tabs[0].page.setContent(`
-            <!doctype html>
-            <html>
-              <head>
-                <title>NimbusLinux Chrome</title>
-                <style>
-                  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }
-                  .card { max-width: 560px; padding: 36px; border-radius: 16px; background: #1e293b; border: 1px solid rgba(255,255,255,0.08); }
-                  h1 { margin: 0 0 10px; font-size: 24px; font-weight: 600; color: #f8fafc; }
-                  p { margin: 0; font-size: 15px; line-height: 1.6; color: #94a3b8; }
-                </style>
-              </head>
-              <body>
-                <div class="card">
-                  <h1>Cloud Chrome Session Ready</h1>
-                  <p>Enter any website URL in the remote address bar above, or click and type directly inside this live Linux browser viewport.</p>
-                </div>
-              </body>
-            </html>
-          `);
+          if (openDefaultHome) {
+            await tabs[0].page
+              .goto(DEFAULT_SEARCH_HOME, { waitUntil: 'domcontentloaded', timeout: 15_000 })
+              .catch((err) => {
+                pushConsole(
+                  'warning',
+                  `DuckDuckGo load warning: ${err instanceof Error ? err.message : String(err)}`
+                );
+              });
+          } else {
+            await tabs[0].page.setContent(`
+              <!doctype html>
+              <html>
+                <head>
+                  <title>NimbusLinux Chrome</title>
+                  <style>
+                    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }
+                    .card { max-width: 560px; padding: 36px; border-radius: 16px; background: #1e293b; border: 1px solid rgba(255,255,255,0.08); }
+                    h1 { margin: 0 0 10px; font-size: 24px; font-weight: 600; color: #f8fafc; }
+                    p { margin: 0; font-size: 15px; line-height: 1.6; color: #94a3b8; }
+                  </style>
+                </head>
+                <body>
+                  <div class="card">
+                    <h1>Cloud Chrome Session Ready</h1>
+                    <p>Search DuckDuckGo or enter any website URL in the address bar above.</p>
+                  </div>
+                </body>
+              </html>
+            `);
+          }
         }
       }
       pushConsole('system', 'Chrome browser launched on Linux container (1280x800).');
@@ -623,12 +657,12 @@ export async function navigateChrome(url: string): Promise<void> {
 
 export async function openNewChromeTab(url?: string): Promise<ChromeTabInfo> {
   return runSerialized(async () => {
-    await launchChrome();
-    const tab = await createManagedTab(url);
+    await launchChrome(false);
+    const tab = await createManagedTab(url || DEFAULT_SEARCH_HOME);
     void queueScreencastSync();
     return {
       id: tab.id,
-      title: (await tab.page.title().catch(() => 'New Tab')) || 'New Tab',
+      title: (await tab.page.title().catch(() => 'DuckDuckGo')) || 'DuckDuckGo',
       url: tab.page.url(),
       active: true,
     };

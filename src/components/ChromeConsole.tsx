@@ -235,7 +235,7 @@ export function ChromeConsole({
     if (busy) return;
     setBusy(true);
     setErrorMsg(null);
-    setFeedback('Launching Chrome (English US) inside Linux container...');
+    setFeedback('Launching Chrome (English US · DuckDuckGo)...');
     try {
       const data = await apiFetch<ChromeActionResponse>('/api/chrome/launch', {
         method: 'POST',
@@ -246,7 +246,7 @@ export function ChromeConsole({
       } else {
         await refreshScreenshot();
       }
-      setFeedback('Chrome browser started (English US).');
+      setFeedback('Chrome browser started on DuckDuckGo (English US).');
     } catch (err) {
       setFeedback(null);
       setErrorMsg(err instanceof Error ? err.message : 'Failed to start Chrome.');
@@ -720,8 +720,8 @@ export function ChromeConsole({
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="https://duckduckgo.com"
-            aria-label="Browser URL"
+            placeholder="Search DuckDuckGo or enter URL (e.g. https://duckduckgo.com)"
+            aria-label="Search DuckDuckGo or enter browser URL"
             className="min-w-[200px] flex-1 rounded-lg border border-slate-700/80 bg-[#0B0F17] px-3.5 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
           />
 
@@ -804,7 +804,7 @@ export function ChromeConsole({
               Chrome viewport is offline
             </p>
             <p className="mt-1 max-w-md text-xs text-slate-400">
-              Start Chrome above or enter a URL and click Go to render websites inside your cloud Linux container.
+              Click Start Chrome above to open DuckDuckGo, or type a search query or URL and click Go.
             </p>
           </div>
         )}
