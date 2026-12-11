@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import puppeteer, { type Browser, type KeyInput, type Page } from 'puppeteer';
-import { ensureCloudHome, resolveWorkspacePath } from './linuxManager.ts';
+import puppeteer, { type Browser, type CDPSession, type KeyInput, type Page } from 'puppeteer';
+import { CLOUD_HOME, ensureCloudHome, resolveWorkspacePath } from './linuxManager.ts';
 
 export interface ChromeTabInfo {
   id: string;
@@ -27,12 +27,116 @@ interface ManagedTab {
 const VIEWPORT = { width: 1280, height: 800 };
 
 let browser: Browser | null = null;
-let launchingPromise: Promise<Browser> | null = null;
+let launchInFlight: Promise<void> | null = null;
 const tabs: ManagedTab[] = [];
 let activeTabId: string | null = null;
 let tabCounter = 0;
 let consoleSeq = 0;
 const consoleLogs: ChromeConsoleEntry[] = [];
+
+type FrameListener = (base64: string) => void;
+const frameSubscribers = new Set<FrameListener>();
+let screencastSession: CDPSession | null = null;
+let screencastPage: Page | null = null;
+let screencastSyncQueue: Promise<void> = Promise.resolve();
+let lastScreencastEmitAt = 0;
+
+async function stopActiveScreencast(): Promise<void> {
+  const session = screencastSession;
+  screencastSession = null;
+  screencastPage = null;
+  if (session) {
+    await session.send('Page.stopScreencast').catch(() => {});
+    await session.detach().catch(() => {});
+  }
+}
+
+function queueScreencastSync(): Promise<void> {
+  screencastSyncQueue = screencastSyncQueue
+    .then(async () => {
+      if (frameSubscribers.size === 0 || !browser || !browser.connected || tabs.length === 0) {
+        await stopActiveScreencast();
+        return;
+      }
+      const active = tabs.find((t) => t.id === activeTabId) || tabs[0];
+      const targetPage = active?.page;
+      if (!targetPage || targetPage.isClosed()) {
+        await stopActiveScreencast();
+        return;
+      }
+      if (screencastSession && screencastPage === targetPage) {
+        return;
+      }
+      await stopActiveScreencast();
+      try {
+        const cdp = await targetPage.createCDPSession();
+        if (frameSubscribers.size === 0 || targetPage.isClosed()) {
+          await cdp.detach().catch(() => {});
+          return;
+        }
+        screencastSession = cdp;
+        screencastPage = targetPage;
+
+        cdp.on('Page.screencastFrame', (ev) => {
+          void cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId }).catch(() => {});
+          const now = Date.now();
+          if (now - lastScreencastEmitAt < 105) {
+            return;
+          }
+          lastScreencastEmitAt = now;
+          lastScreenshotBuffer = Buffer.from(ev.data, 'base64');
+          lastScreenshotAt = now;
+          for (const listener of frameSubscribers) {
+            try {
+              listener(ev.data);
+            } catch {
+              // Ignore disconnected subscriber
+            }
+          }
+        });
+
+        await cdp.send('Page.startScreencast', {
+          format: 'jpeg',
+          quality: 58,
+          maxWidth: VIEWPORT.width,
+          maxHeight: VIEWPORT.height,
+          everyNthFrame: 2,
+        });
+      } catch {
+        await stopActiveScreencast();
+      }
+    })
+    .catch(() => {});
+  return screencastSyncQueue;
+}
+
+export function subscribeChromeFrames(listener: FrameListener): () => void {
+  frameSubscribers.add(listener);
+  void queueScreencastSync();
+
+  if (lastScreenshotBuffer) {
+    try {
+      listener(lastScreenshotBuffer.toString('base64'));
+    } catch {
+      // Ignore
+    }
+  } else if (browser && browser.connected && tabs.length > 0) {
+    void getChromeScreenshotBase64(60)
+      .then((b64) => {
+        if (frameSubscribers.has(listener)) {
+          listener(b64);
+        }
+      })
+      .catch(() => {});
+  }
+
+  return () => {
+    frameSubscribers.delete(listener);
+    if (frameSubscribers.size === 0) {
+      void queueScreencastSync();
+    }
+  };
+}
 
 function pushConsole(level: string, text: string): void {
   consoleLogs.push({
@@ -85,13 +189,24 @@ function attachPageListeners(page: Page): void {
   });
 }
 
+async function configurePageDefaults(page: Page): Promise<void> {
+  await page.setViewport(VIEWPORT);
+  await page.setExtraHTTPHeaders({
+    'Accept-Language': 'en-US,en;q=0.9',
+  });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'language', { get: () => 'en-US' });
+    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+  });
+  attachPageListeners(page);
+}
+
 async function createManagedTab(initialUrl?: string): Promise<ManagedTab> {
   if (!browser) {
     throw new Error('Browser is not running.');
   }
   const page = await browser.newPage();
-  await page.setViewport(VIEWPORT);
-  attachPageListeners(page);
+  await configurePageDefaults(page);
 
   const id = `tab_${++tabCounter}`;
   const tab: ManagedTab = { id, page };
@@ -241,95 +356,148 @@ async function ensureChromeInstalled(): Promise<string> {
 }
 
 export async function launchChrome(): Promise<void> {
-  if (browser && browser.connected) {
-    if (tabs.length === 0) {
-      await createManagedTab();
+  if (browser && browser.connected && tabs.length > 0) {
+    return;
+  }
+
+  if (launchInFlight) {
+    await launchInFlight;
+    return;
+  }
+
+  launchInFlight = (async () => {
+    try {
+      if (!browser || !browser.connected) {
+        ensureCloudHome();
+        const profileDir = path.join(CLOUD_HOME, '.chrome-profile');
+        fs.mkdirSync(profileDir, { recursive: true });
+        for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+          const lockPath = path.join(profileDir, lockName);
+          try {
+            fs.rmSync(lockPath, { force: true });
+          } catch {
+            // Ignore lock cleanup errors
+          }
+        }
+
+        const executablePath = await ensureChromeInstalled();
+        let launched: Browser;
+        try {
+          launched = await puppeteer.launch({
+            headless: true,
+            executablePath,
+            userDataDir: profileDir,
+            args: [
+              '--no-sandbox',
+              '--disable-setuid-sandbox',
+              '--disable-dev-shm-usage',
+              '--disable-gpu',
+              '--no-first-run',
+              '--disable-extensions',
+              '--mute-audio',
+              '--lang=en-US',
+              '--window-size=1280,800',
+              '--renderer-process-limit=2',
+              '--disk-cache-size=33554432',
+              '--disable-background-networking',
+              '--disable-breakpad',
+              '--disable-ipc-flooding-protection',
+              '--js-flags=--max-old-space-size=256',
+            ],
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('shared libraries') || msg.includes('libnss3') || msg.includes('libgbm')) {
+            throw new Error(
+              'Chrome requires Linux Chromium libraries. On Render, deploy using the Dockerfile (runtime: docker) instead of native Node.'
+            );
+          }
+          throw err;
+        }
+
+        browser = launched;
+        tabs.length = 0;
+        activeTabId = null;
+
+        browser.on('disconnected', () => {
+          browser = null;
+          tabs.length = 0;
+          activeTabId = null;
+          lastScreenshotBuffer = null;
+          lastScreenshotAt = 0;
+          void stopActiveScreencast();
+          pushConsole('system', 'Chrome browser process disconnected.');
+        });
+      }
+
+      if (tabs.length === 0) {
+        const existingPages = await browser.pages();
+        for (const p of existingPages) {
+          await configurePageDefaults(p);
+          const id = `tab_${++tabCounter}`;
+          tabs.push({ id, page: p });
+        }
+
+        if (tabs.length === 0) {
+          await createManagedTab();
+        } else {
+          activeTabId = tabs[0].id;
+          await tabs[0].page.setContent(`
+            <!doctype html>
+            <html>
+              <head>
+                <title>NimbusLinux Chrome</title>
+                <style>
+                  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }
+                  .card { max-width: 560px; padding: 36px; border-radius: 16px; background: #1e293b; border: 1px solid rgba(255,255,255,0.08); }
+                  h1 { margin: 0 0 10px; font-size: 24px; font-weight: 600; color: #f8fafc; }
+                  p { margin: 0; font-size: 15px; line-height: 1.6; color: #94a3b8; }
+                </style>
+              </head>
+              <body>
+                <div class="card">
+                  <h1>Cloud Chrome Session Ready</h1>
+                  <p>Enter any website URL in the remote address bar above, or click and type directly inside this live Linux browser viewport.</p>
+                </div>
+              </body>
+            </html>
+          `);
+        }
+      }
+      pushConsole('system', 'Chrome browser launched on Linux container (1280x800).');
+      void queueScreencastSync();
+    } finally {
+      launchInFlight = null;
     }
-    return;
-  }
-
-  if (launchingPromise) {
-    await launchingPromise;
-    return;
-  }
-
-  launchingPromise = (async () => {
-    const executablePath = await ensureChromeInstalled();
-    return puppeteer.launch({
-      headless: true,
-      executablePath,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--window-size=1280,800',
-      ],
-    });
   })();
 
-  try {
-    browser = await launchingPromise;
-    browser.on('disconnected', () => {
-      browser = null;
-      tabs.length = 0;
-      activeTabId = null;
-      pushConsole('system', 'Chrome browser process disconnected.');
-    });
-
-    const existingPages = await browser.pages();
-    for (const p of existingPages) {
-      await p.setViewport(VIEWPORT);
-      attachPageListeners(p);
-      const id = `tab_${++tabCounter}`;
-      tabs.push({ id, page: p });
-    }
-
-    if (tabs.length === 0) {
-      await createManagedTab();
-    } else {
-      activeTabId = tabs[0].id;
-      await tabs[0].page.setContent(`
-        <!doctype html>
-        <html>
-          <head>
-            <title>NimbusLinux Chrome</title>
-            <style>
-              body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }
-              .card { max-width: 560px; padding: 36px; border-radius: 16px; background: #1e293b; border: 1px solid rgba(255,255,255,0.08); }
-              h1 { margin: 0 0 10px; font-size: 24px; font-weight: 600; color: #f8fafc; }
-              p { margin: 0; font-size: 15px; line-height: 1.6; color: #94a3b8; }
-            </style>
-          </head>
-          <body>
-            <div class="card">
-              <h1>Cloud Chrome Session Ready</h1>
-              <p>Enter any website URL in the remote address bar above, or click and type directly inside this live Linux browser viewport.</p>
-            </div>
-          </body>
-        </html>
-      `);
-    }
-    pushConsole('system', 'Chrome browser launched on Linux container (1280x800).');
-  } finally {
-    launchingPromise = null;
-  }
+  await launchInFlight;
 }
 
 export async function closeChrome(): Promise<void> {
+  if (launchInFlight) {
+    await launchInFlight.catch(() => {});
+  }
+  await stopActiveScreencast();
   if (browser) {
     await browser.close().catch(() => {});
     browser = null;
     tabs.length = 0;
     activeTabId = null;
+    lastScreenshotBuffer = null;
+    lastScreenshotAt = 0;
     pushConsole('system', 'Chrome browser closed.');
   }
 }
 
-function getActivePage(): Page {
-  const found = tabs.find((t) => t.id === activeTabId) || tabs[0];
+async function ensureActivePage(): Promise<Page> {
+  await launchChrome();
+  let found = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  if (!found && browser && browser.connected) {
+    found = await createManagedTab();
+  }
   if (!found) {
-    throw new Error('No active Chrome tab. Launch Chrome first.');
+    throw new Error('Unable to initialize a Chrome tab.');
   }
   activeTabId = found.id;
   return found.page;
@@ -361,8 +529,17 @@ export async function getChromeStatus(): Promise<{
     let title = 'Untitled';
     let url = 'about:blank';
     try {
-      title = (await t.page.title()) || 'Untitled';
       url = t.page.url() || 'about:blank';
+      let titleTimer: ReturnType<typeof setTimeout> | undefined;
+      title =
+        (await Promise.race([
+          t.page.title(),
+          new Promise<string>((resolve) => {
+            titleTimer = setTimeout(() => resolve('Loading...'), 1500);
+          }),
+        ]).finally(() => {
+          if (titleTimer) clearTimeout(titleTimer);
+        })) || 'Untitled';
     } catch {
       // Page might be mid-navigation
     }
@@ -386,22 +563,76 @@ export async function getChromeStatus(): Promise<{
   };
 }
 
+let opQueue: Promise<unknown> = Promise.resolve();
+let activeMutatingOps = 0;
+let lastScreenshotBuffer: Buffer | null = null;
+let lastScreenshotAt = 0;
+let screenshotInFlight: Promise<Buffer> | null = null;
+
+function runSerialized<T>(task: () => Promise<T>): Promise<T> {
+  activeMutatingOps += 1;
+  const next = opQueue.then(task, task);
+  opQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next.finally(() => {
+    activeMutatingOps = Math.max(0, activeMutatingOps - 1);
+  });
+}
+
+async function capturePageJpeg(page: Page, quality: number): Promise<Buffer> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Screenshot timed out.')), 8000);
+  });
+  try {
+    const raw = await Promise.race([
+      page.screenshot({
+        type: 'jpeg',
+        quality: Math.max(30, Math.min(95, quality)),
+      }),
+      timeoutPromise,
+    ]);
+    const buf = Buffer.from(raw);
+    lastScreenshotBuffer = buf;
+    lastScreenshotAt = Date.now();
+    return buf;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function navigateChrome(url: string): Promise<void> {
-  await launchChrome();
   const safeUrl = validateBrowserUrl(url);
-  const page = getActivePage();
-  await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+  await runSerialized(async () => {
+    const page = await ensureActivePage();
+    try {
+      await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('timeout')) {
+        pushConsole('warning', `Page load exceeded 15s for ${safeUrl}; displaying current frame.`);
+      } else {
+        throw err;
+      }
+    }
+    await capturePageJpeg(page, 68).catch(() => {});
+  });
 }
 
 export async function openNewChromeTab(url?: string): Promise<ChromeTabInfo> {
-  await launchChrome();
-  const tab = await createManagedTab(url);
-  return {
-    id: tab.id,
-    title: (await tab.page.title().catch(() => 'New Tab')) || 'New Tab',
-    url: tab.page.url(),
-    active: true,
-  };
+  return runSerialized(async () => {
+    await launchChrome();
+    const tab = await createManagedTab(url);
+    void queueScreencastSync();
+    return {
+      id: tab.id,
+      title: (await tab.page.title().catch(() => 'New Tab')) || 'New Tab',
+      url: tab.page.url(),
+      active: true,
+    };
+  });
 }
 
 export function switchChromeTab(tabId: string): void {
@@ -410,20 +641,24 @@ export function switchChromeTab(tabId: string): void {
     throw new Error('Tab not found.');
   }
   activeTabId = found.id;
+  void queueScreencastSync();
 }
 
 export async function closeChromeTab(tabId: string): Promise<void> {
-  const index = tabs.findIndex((t) => t.id === tabId);
-  if (index === -1) {
-    throw new Error('Tab not found.');
-  }
-  const [removed] = tabs.splice(index, 1);
-  await removed.page.close().catch(() => {});
-  if (tabs.length === 0 && browser && browser.connected) {
-    await createManagedTab();
-  } else if (activeTabId === tabId) {
-    activeTabId = tabs[Math.max(0, index - 1)]?.id ?? null;
-  }
+  await runSerialized(async () => {
+    const index = tabs.findIndex((t) => t.id === tabId);
+    if (index === -1) {
+      throw new Error('Tab not found.');
+    }
+    const [removed] = tabs.splice(index, 1);
+    await removed.page.close().catch(() => {});
+    if (tabs.length === 0 && browser && browser.connected) {
+      await createManagedTab();
+    } else if (activeTabId === tabId) {
+      activeTabId = tabs[Math.max(0, index - 1)]?.id ?? null;
+    }
+    void queueScreencastSync();
+  });
 }
 
 export async function performChromeAction(payload: {
@@ -432,69 +667,113 @@ export async function performChromeAction(payload: {
   y?: number;
   text?: string;
   key?: string;
+  pressEnter?: boolean;
   deltaX?: number;
   deltaY?: number;
 }): Promise<void> {
-  await launchChrome();
-  const page = getActivePage();
+  await runSerialized(async () => {
+    const page = await ensureActivePage();
 
-  switch (payload.type) {
-    case 'back':
-      await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
-      break;
-    case 'forward':
-      await page.goForward({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
-      break;
-    case 'reload':
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {});
-      break;
-    case 'click': {
-      const x = Math.max(0, Math.min(VIEWPORT.width, Math.round(Number(payload.x) || 0)));
-      const y = Math.max(0, Math.min(VIEWPORT.height, Math.round(Number(payload.y) || 0)));
-      await page.mouse.click(x, y);
-      break;
-    }
-    case 'type': {
-      if (typeof payload.text === 'string' && payload.text.length > 0) {
-        await page.keyboard.type(payload.text, { delay: 12 });
+    switch (payload.type) {
+      case 'back':
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 12_000 }).catch(() => {});
+        break;
+      case 'forward':
+        await page.goForward({ waitUntil: 'domcontentloaded', timeout: 12_000 }).catch(() => {});
+        break;
+      case 'reload':
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
+        break;
+      case 'click': {
+        const x = Math.max(0, Math.min(VIEWPORT.width, Math.round(Number(payload.x) || 0)));
+        const y = Math.max(0, Math.min(VIEWPORT.height, Math.round(Number(payload.y) || 0)));
+        await page.mouse.click(x, y, { delay: 20 });
+        await new Promise((r) => setTimeout(r, 45));
+        break;
       }
-      break;
-    }
-    case 'key': {
-      const allowedKeys = new Set([
-        'Enter',
-        'Backspace',
-        'Tab',
-        'Escape',
-        'Space',
-        'ArrowUp',
-        'ArrowDown',
-        'ArrowLeft',
-        'ArrowRight',
-        'Delete',
-      ]);
-      if (payload.key && allowedKeys.has(payload.key)) {
-        await page.keyboard.press(payload.key as KeyInput);
+      case 'type': {
+        if (typeof payload.text === 'string' && payload.text.length > 0) {
+          await page.keyboard.type(payload.text, { delay: 4 });
+        }
+        if (payload.pressEnter) {
+          await page.keyboard.press('Enter');
+        }
+        await new Promise((r) => setTimeout(r, 45));
+        break;
       }
-      break;
+      case 'key': {
+        const allowedKeys = new Set([
+          'Enter',
+          'Backspace',
+          'Tab',
+          'Escape',
+          'Space',
+          'ArrowUp',
+          'ArrowDown',
+          'ArrowLeft',
+          'ArrowRight',
+          'Delete',
+        ]);
+        if (payload.key && allowedKeys.has(payload.key)) {
+          await page.keyboard.press(payload.key as KeyInput);
+          await new Promise((r) => setTimeout(r, 45));
+        }
+        break;
+      }
+      case 'scroll': {
+        if (typeof payload.x === 'number' && typeof payload.y === 'number') {
+          const mx = Math.max(0, Math.min(VIEWPORT.width, Math.round(payload.x)));
+          const my = Math.max(0, Math.min(VIEWPORT.height, Math.round(payload.y)));
+          await page.mouse.move(mx, my);
+        }
+        const dx = Math.max(-4000, Math.min(4000, Number(payload.deltaX) || 0));
+        const dy = Math.max(-4000, Math.min(4000, Number(payload.deltaY) || 0));
+        await page.mouse.wheel({ deltaX: dx, deltaY: dy });
+        await new Promise((r) => setTimeout(r, 35));
+        break;
+      }
     }
-    case 'scroll': {
-      const dx = Math.max(-2000, Math.min(2000, Number(payload.deltaX) || 0));
-      const dy = Math.max(-2000, Math.min(2000, Number(payload.deltaY) || 0));
-      await page.mouse.wheel({ deltaX: dx, deltaY: dy });
-      break;
+
+    if (!screencastSession || Date.now() - lastScreenshotAt > 250) {
+      await capturePageJpeg(page, 64).catch(() => {});
     }
-  }
+  });
 }
 
-export async function getChromeScreenshot(quality = 75): Promise<Buffer> {
-  await launchChrome();
-  const page = getActivePage();
-  const raw = await page.screenshot({
-    type: 'jpeg',
-    quality: Math.max(30, Math.min(95, quality)),
+export async function getChromeScreenshot(quality = 72): Promise<Buffer> {
+  if (activeMutatingOps > 0) {
+    if (lastScreenshotBuffer) {
+      return lastScreenshotBuffer;
+    }
+    await opQueue.catch(() => {});
+    if (lastScreenshotBuffer) {
+      return lastScreenshotBuffer;
+    }
+  }
+  if (screenshotInFlight) {
+    return screenshotInFlight;
+  }
+
+  screenshotInFlight = (async () => {
+    const page = await ensureActivePage();
+    return capturePageJpeg(page, quality);
+  })().finally(() => {
+    screenshotInFlight = null;
   });
-  return Buffer.from(raw);
+
+  return screenshotInFlight;
+}
+
+export async function getChromeScreenshotBase64(quality = 68): Promise<string> {
+  if (lastScreenshotBuffer && Date.now() - lastScreenshotAt < 750) {
+    return lastScreenshotBuffer.toString('base64');
+  }
+  if (lastScreenshotBuffer && activeMutatingOps === 0 && !screenshotInFlight) {
+    const buf = await getChromeScreenshot(quality).catch(() => lastScreenshotBuffer!);
+    return buf.toString('base64');
+  }
+  const buf = await getChromeScreenshot(quality);
+  return buf.toString('base64');
 }
 
 export async function saveChromeCaptureToWorkspace(): Promise<{
@@ -503,21 +782,22 @@ export async function saveChromeCaptureToWorkspace(): Promise<{
   size: number;
   base64: string;
 }> {
-  ensureCloudHome();
-  await launchChrome();
-  const page = getActivePage();
-  const pngRaw = await page.screenshot({ type: 'png', fullPage: false });
-  const buffer = Buffer.from(pngRaw);
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const fileName = `chrome_capture_${stamp}.png`;
-  const targetPath = resolveWorkspacePath(path.join('captures', fileName));
-  fs.writeFileSync(targetPath, buffer);
-  return {
-    name: fileName,
-    relativePath: `captures/${fileName}`,
-    size: buffer.length,
-    base64: buffer.toString('base64'),
-  };
+  return runSerialized(async () => {
+    ensureCloudHome();
+    const page = await ensureActivePage();
+    const pngRaw = await page.screenshot({ type: 'png', fullPage: false });
+    const buffer = Buffer.from(pngRaw);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const fileName = `chrome_capture_${stamp}.png`;
+    const targetPath = resolveWorkspacePath(path.join('captures', fileName));
+    fs.writeFileSync(targetPath, buffer);
+    return {
+      name: fileName,
+      relativePath: `captures/${fileName}`,
+      size: buffer.length,
+      base64: buffer.toString('base64'),
+    };
+  });
 }
 
 export function getChromeConsoleLogs(): ChromeConsoleEntry[] {

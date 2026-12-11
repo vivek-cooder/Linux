@@ -146,8 +146,10 @@ export default function App() {
     if (!sessionUser) return;
     void refreshTelemetry();
     const timer = setInterval(() => {
-      void refreshTelemetry();
-    }, 8000);
+      if (!document.hidden) {
+        void refreshTelemetry();
+      }
+    }, 15_000);
     return () => clearInterval(timer);
   }, [sessionUser, refreshTelemetry]);
 

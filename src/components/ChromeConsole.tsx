@@ -6,6 +6,7 @@ import {
   ChevronUp,
   CloudUpload,
   Globe,
+  Keyboard,
   Pause,
   Play,
   Plus,
@@ -15,8 +16,17 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
-import { apiFetch, apiFetchBinaryUrl } from '../lib/api';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type TouchEvent,
+} from 'react';
+import { apiFetch, apiFetchBinaryUrl, streamAuthenticatedSse } from '../lib/api';
 import { uploadBase64ToDrive } from '../lib/driveClient';
 
 export interface ChromeStatus {
@@ -27,6 +37,11 @@ export interface ChromeStatus {
   title: string;
   viewport: { width: number; height: number };
   consoleCount: number;
+}
+
+interface ChromeActionResponse {
+  chrome: ChromeStatus;
+  frameBase64?: string;
 }
 
 interface ChromeConsoleEntry {
@@ -43,6 +58,18 @@ interface ChromeConsoleProps {
   onNeedDriveToken: () => void;
 }
 
+const SPECIAL_KEYS = new Set([
+  'Enter',
+  'Backspace',
+  'Tab',
+  'Escape',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Delete',
+]);
+
 export function ChromeConsole({
   driveToken,
   driveRootId,
@@ -50,18 +77,43 @@ export function ChromeConsole({
   onNeedDriveToken,
 }: ChromeConsoleProps) {
   const [status, setStatus] = useState<ChromeStatus | null>(null);
-  const [urlInput, setUrlInput] = useState('https://example.com');
+  const [urlInput, setUrlInput] = useState('https://duckduckgo.com');
   const [typeInput, setTypeInput] = useState('');
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [autoStream, setAutoStream] = useState(true);
   const [busy, setBusy] = useState(false);
   const [savingDrive, setSavingDrive] = useState(false);
+  const [viewportFocused, setViewportFocused] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showConsole, setShowConsole] = useState(false);
   const [consoleEntries, setConsoleEntries] = useState<ChromeConsoleEntry[]>([]);
-  const prevObjectUrlRef = useRef<string | null>(null);
+
+  const prevBlobUrlRef = useRef<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
+  const streamingRef = useRef(false);
+  const pendingCharsRef = useRef('');
+  const flushTimerRef = useRef<number | null>(null);
+  const wheelBufferRef = useRef<{ dx: number; dy: number; x?: number; y?: number }>({ dx: 0, dy: 0 });
+  const wheelTimerRef = useRef<number | null>(null);
+  const wheelFlushingRef = useRef(false);
+  const touchStateRef = useRef<{
+    startX: number;
+    startY: number;
+    lastY: number;
+    lastX: number;
+    moved: boolean;
+  } | null>(null);
+
+  const applyFrameBase64 = useCallback((b64?: string) => {
+    if (!b64) return;
+    if (prevBlobUrlRef.current) {
+      URL.revokeObjectURL(prevBlobUrlRef.current);
+      prevBlobUrlRef.current = null;
+    }
+    setFrameUrl(`data:image/jpeg;base64,${b64}`);
+  }, []);
 
   const syncStatus = useCallback(
     (next: ChromeStatus) => {
@@ -75,15 +127,19 @@ export function ChromeConsole({
   );
 
   const refreshScreenshot = useCallback(async () => {
+    if (streamingRef.current) return;
+    streamingRef.current = true;
     try {
-      const nextUrl = await apiFetchBinaryUrl(`/api/chrome/screenshot?q=75&t=${Date.now()}`);
-      if (prevObjectUrlRef.current) {
-        URL.revokeObjectURL(prevObjectUrlRef.current);
+      const nextUrl = await apiFetchBinaryUrl(`/api/chrome/screenshot?q=68&t=${Date.now()}`);
+      if (prevBlobUrlRef.current) {
+        URL.revokeObjectURL(prevBlobUrlRef.current);
       }
-      prevObjectUrlRef.current = nextUrl;
+      prevBlobUrlRef.current = nextUrl;
       setFrameUrl(nextUrl);
     } catch {
       // Browser may be stopped
+    } finally {
+      streamingRef.current = false;
     }
   }, []);
 
@@ -102,37 +158,97 @@ export function ChromeConsole({
   useEffect(() => {
     void loadStatus();
     return () => {
-      if (prevObjectUrlRef.current) {
-        URL.revokeObjectURL(prevObjectUrlRef.current);
+      if (prevBlobUrlRef.current) {
+        URL.revokeObjectURL(prevBlobUrlRef.current);
+      }
+      if (flushTimerRef.current) {
+        window.clearTimeout(flushTimerRef.current);
+      }
+      if (wheelTimerRef.current) {
+        window.clearTimeout(wheelTimerRef.current);
       }
     };
   }, [loadStatus]);
 
   useEffect(() => {
-    if (!autoStream || !status?.running) return;
-    const timer = setInterval(() => {
-      void refreshScreenshot();
-      if (showConsole) {
-        void apiFetch<{ logs: ChromeConsoleEntry[] }>('/api/chrome/console')
-          .then((res) => setConsoleEntries(res.logs))
-          .catch(() => {});
+    if (!autoStream || !status?.running || busy) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    let fallbackTimer: number | null = null;
+
+    const runAdaptiveFallback = async () => {
+      while (!cancelled && !controller.signal.aborted) {
+        await refreshScreenshot();
+        if (cancelled || controller.signal.aborted) break;
+        await new Promise<void>((resolve) => {
+          fallbackTimer = window.setTimeout(resolve, 450);
+        });
       }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [autoStream, status?.running, showConsole, refreshScreenshot]);
+    };
+
+    const startStream = async () => {
+      while (!cancelled && !controller.signal.aborted) {
+        try {
+          await streamAuthenticatedSse('/api/chrome/stream', {
+            signal: controller.signal,
+            onEvent: (eventName, data) => {
+              if (eventName === 'frame' && data) {
+                applyFrameBase64(data);
+              }
+            },
+          });
+        } catch {
+          if (cancelled || controller.signal.aborted) break;
+          await runAdaptiveFallback();
+          break;
+        }
+        if (!cancelled && !controller.signal.aborted) {
+          await new Promise<void>((resolve) => {
+            fallbackTimer = window.setTimeout(resolve, 500);
+          });
+        }
+      }
+    };
+
+    void startStream();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (fallbackTimer) {
+        window.clearTimeout(fallbackTimer);
+      }
+    };
+  }, [autoStream, status?.running, busy, applyFrameBase64, refreshScreenshot]);
+
+  useEffect(() => {
+    if (!showConsole || !status?.running) return;
+    const timer = window.setInterval(() => {
+      void apiFetch<{ logs: ChromeConsoleEntry[] }>('/api/chrome/console')
+        .then((res) => setConsoleEntries(res.logs))
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [showConsole, status?.running]);
 
   const handleLaunch = async () => {
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
-    setFeedback(null);
+    setFeedback('Launching Chrome (English US) inside Linux container...');
     try {
-      const data = await apiFetch<{ chrome: ChromeStatus }>('/api/chrome/launch', {
+      const data = await apiFetch<ChromeActionResponse>('/api/chrome/launch', {
         method: 'POST',
       });
       syncStatus(data.chrome);
-      await refreshScreenshot();
-      setFeedback('Chrome browser started on Linux host.');
+      if (data.frameBase64) {
+        applyFrameBase64(data.frameBase64);
+      } else {
+        await refreshScreenshot();
+      }
+      setFeedback('Chrome browser started (English US).');
     } catch (err) {
+      setFeedback(null);
       setErrorMsg(err instanceof Error ? err.message : 'Failed to start Chrome.');
     } finally {
       setBusy(false);
@@ -140,6 +256,7 @@ export function ChromeConsole({
   };
 
   const handleCloseBrowser = async () => {
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -156,56 +273,241 @@ export function ChromeConsole({
     }
   };
 
+  const navigateToUrl = useCallback(
+    async (rawUrl: string) => {
+      const target = rawUrl.trim();
+      if (!target || busy) return;
+      setUrlInput(target);
+      setBusy(true);
+      setErrorMsg(null);
+      setFeedback(`Loading ${target}...`);
+      try {
+        const data = await apiFetch<ChromeActionResponse>(
+          '/api/chrome/navigate',
+          {
+            method: 'POST',
+            body: JSON.stringify({ url: target }),
+          },
+          30_000
+        );
+        syncStatus(data.chrome);
+        if (data.frameBase64) {
+          applyFrameBase64(data.frameBase64);
+        } else {
+          await refreshScreenshot();
+        }
+        setFeedback(null);
+      } catch (err) {
+        setFeedback(null);
+        setErrorMsg(err instanceof Error ? err.message : 'Navigation failed.');
+        void loadStatus();
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyFrameBase64, busy, loadStatus, refreshScreenshot, syncStatus]
+  );
+
   const handleNavigate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
-    setBusy(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const data = await apiFetch<{ chrome: ChromeStatus }>('/api/chrome/navigate', {
-        method: 'POST',
-        body: JSON.stringify({ url: urlInput.trim() }),
-      });
-      syncStatus(data.chrome);
-      await refreshScreenshot();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Navigation failed.');
-    } finally {
-      setBusy(false);
-    }
+    await navigateToUrl(urlInput);
   };
 
-  const sendAction = async (payload: Record<string, unknown>) => {
-    setErrorMsg(null);
-    try {
-      const data = await apiFetch<{ chrome: ChromeStatus }>('/api/chrome/action', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      syncStatus(data.chrome);
-      setTimeout(() => void refreshScreenshot(), 180);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Action failed.');
+  const sendAction = useCallback(
+    async (payload: Record<string, unknown>) => {
+      setErrorMsg(null);
+      try {
+        const data = await apiFetch<ChromeActionResponse>('/api/chrome/action', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        syncStatus(data.chrome);
+        if (data.frameBase64) {
+          applyFrameBase64(data.frameBase64);
+        } else {
+          void refreshScreenshot();
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Action failed.');
+      }
+    },
+    [applyFrameBase64, refreshScreenshot, syncStatus]
+  );
+
+  const flushPendingChars = useCallback(async () => {
+    if (flushTimerRef.current) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
     }
-  };
+    const text = pendingCharsRef.current;
+    if (!text) return;
+    pendingCharsRef.current = '';
+    await sendAction({ type: 'type', text });
+  }, [sendAction]);
+
+  const getViewportCoords = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number } | null => {
+      if (!imgRef.current || !status?.running) return null;
+      const rect = imgRef.current.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const scaleX = (status.viewport.width || 1280) / rect.width;
+      const scaleY = (status.viewport.height || 800) / rect.height;
+      return {
+        x: Math.max(0, Math.min(status.viewport.width || 1280, Math.round((clientX - rect.left) * scaleX))),
+        y: Math.max(0, Math.min(status.viewport.height || 800, Math.round((clientY - rect.top) * scaleY))),
+      };
+    },
+    [status]
+  );
+
+  const flushPendingWheel = useCallback(async () => {
+    if (wheelFlushingRef.current) return;
+    const buf = wheelBufferRef.current;
+    if (Math.abs(buf.dx) < 1 && Math.abs(buf.dy) < 1) return;
+
+    const deltaX = Math.round(buf.dx);
+    const deltaY = Math.round(buf.dy);
+    const x = buf.x;
+    const y = buf.y;
+    buf.dx = 0;
+    buf.dy = 0;
+
+    wheelFlushingRef.current = true;
+    try {
+      await sendAction({ type: 'scroll', x, y, deltaX, deltaY });
+    } finally {
+      wheelFlushingRef.current = false;
+      if (Math.abs(wheelBufferRef.current.dx) >= 1 || Math.abs(wheelBufferRef.current.dy) >= 1) {
+        void flushPendingWheel();
+      }
+    }
+  }, [sendAction]);
+
+  const queueWheelDelta = useCallback(
+    (dx: number, dy: number, clientX?: number, clientY?: number) => {
+      const coords =
+        typeof clientX === 'number' && typeof clientY === 'number'
+          ? getViewportCoords(clientX, clientY)
+          : null;
+      wheelBufferRef.current.dx += dx;
+      wheelBufferRef.current.dy += dy;
+      if (coords) {
+        wheelBufferRef.current.x = coords.x;
+        wheelBufferRef.current.y = coords.y;
+      }
+      if (wheelTimerRef.current) {
+        window.clearTimeout(wheelTimerRef.current);
+      }
+      wheelTimerRef.current = window.setTimeout(() => {
+        wheelTimerRef.current = null;
+        void flushPendingWheel();
+      }, 65);
+    },
+    [flushPendingWheel, getViewportCoords]
+  );
+
+  useEffect(() => {
+    const el = viewportBoxRef.current;
+    if (!el || !status?.running) return;
+
+    const handleNativeWheel = (e: globalThis.WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const multiplier = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1;
+      queueWheelDelta(e.deltaX * multiplier, e.deltaY * multiplier, e.clientX, e.clientY);
+    };
+
+    el.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleNativeWheel);
+    };
+  }, [status?.running, frameUrl, queueWheelDelta]);
 
   const handleViewportClick = async (e: MouseEvent<HTMLImageElement>) => {
-    if (!imgRef.current || !status?.running) return;
-    const rect = imgRef.current.getBoundingClientRect();
-    const scaleX = (status.viewport.width || 1280) / rect.width;
-    const scaleY = (status.viewport.height || 800) / rect.height;
-    const x = Math.round((e.clientX - rect.left) * scaleX);
-    const y = Math.round((e.clientY - rect.top) * scaleY);
-    await sendAction({ type: 'click', x, y });
+    if (!status?.running) return;
+    viewportBoxRef.current?.focus();
+    const coords = getViewportCoords(e.clientX, e.clientY);
+    if (!coords) return;
+    await sendAction({ type: 'click', x: coords.x, y: coords.y });
+  };
+
+  const handleViewportTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (!status?.running || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    touchStateRef.current = {
+      startX: t.clientX,
+      startY: t.clientY,
+      lastX: t.clientX,
+      lastY: t.clientY,
+      moved: false,
+    };
+  };
+
+  const handleViewportTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (!status?.running || !touchStateRef.current || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const stepX = touchStateRef.current.lastX - t.clientX;
+    const stepY = touchStateRef.current.lastY - t.clientY;
+    const totalMove =
+      Math.abs(t.clientX - touchStateRef.current.startX) +
+      Math.abs(t.clientY - touchStateRef.current.startY);
+    if (totalMove > 8) {
+      touchStateRef.current.moved = true;
+    }
+    touchStateRef.current.lastX = t.clientX;
+    touchStateRef.current.lastY = t.clientY;
+    if (touchStateRef.current.moved) {
+      queueWheelDelta(stepX * 1.4, stepY * 1.4, t.clientX, t.clientY);
+    }
+  };
+
+  const handleViewportTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    const state = touchStateRef.current;
+    touchStateRef.current = null;
+    if (state?.moved) {
+      e.preventDefault();
+    }
+  };
+
+  const handleViewportKeyDown = async (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!status?.running) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    if (SPECIAL_KEYS.has(e.key)) {
+      e.preventDefault();
+      await flushPendingChars();
+      await sendAction({ type: 'key', key: e.key });
+      return;
+    }
+
+    if (e.key === ' ') {
+      e.preventDefault();
+      pendingCharsRef.current += ' ';
+    } else if (e.key.length === 1) {
+      e.preventDefault();
+      pendingCharsRef.current += e.key;
+    } else {
+      return;
+    }
+
+    if (flushTimerRef.current) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      void flushPendingChars();
+    }, 75);
+  };
+
+  const sendMobileText = async (pressEnter: boolean) => {
+    if (!typeInput) return;
+    const textToSend = typeInput;
+    setTypeInput('');
+    await sendAction({ type: 'type', text: textToSend, pressEnter });
   };
 
   const handleTypeSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!typeInput) return;
-    const textToSend = typeInput;
-    setTypeInput('');
-    await sendAction({ type: 'type', text: textToSend });
+    await sendMobileText(false);
   };
 
   const handleCaptureLocal = async () => {
@@ -258,7 +560,7 @@ export function ChromeConsole({
               <h2 className="text-base font-semibold text-slate-100">Remote Chrome Browser</h2>
               <p className="text-xs text-slate-400">
                 {status?.running
-                  ? `Running (${status.viewport.width}×${status.viewport.height}) · ${status.tabs.length} tab(s)`
+                  ? `Running (${status.viewport.width}×${status.viewport.height}) · English (US) · ${status.tabs.length} tab(s)`
                   : 'Browser stopped · Click Start Chrome to open a cloud session'}
               </p>
             </div>
@@ -331,12 +633,12 @@ export function ChromeConsole({
                 <button
                   type="button"
                   onClick={() =>
-                    void apiFetch<{ chrome: ChromeStatus }>('/api/chrome/tabs/switch', {
+                    void apiFetch<ChromeActionResponse>('/api/chrome/tabs/switch', {
                       method: 'POST',
                       body: JSON.stringify({ tabId: tab.id }),
                     }).then((res) => {
                       syncStatus(res.chrome);
-                      void refreshScreenshot();
+                      applyFrameBase64(res.frameBase64);
                     })
                   }
                   className="max-w-[160px] truncate text-left font-medium"
@@ -347,11 +649,11 @@ export function ChromeConsole({
                   <button
                     type="button"
                     onClick={() =>
-                      void apiFetch<{ chrome: ChromeStatus }>(`/api/chrome/tabs/${tab.id}`, {
+                      void apiFetch<ChromeActionResponse>(`/api/chrome/tabs/${tab.id}`, {
                         method: 'DELETE',
                       }).then((res) => {
                         syncStatus(res.chrome);
-                        void refreshScreenshot();
+                        applyFrameBase64(res.frameBase64);
                       })
                     }
                     className="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-white"
@@ -365,12 +667,12 @@ export function ChromeConsole({
             <button
               type="button"
               onClick={() =>
-                void apiFetch<{ chrome: ChromeStatus }>('/api/chrome/tabs', {
+                void apiFetch<ChromeActionResponse>('/api/chrome/tabs', {
                   method: 'POST',
                   body: JSON.stringify({}),
                 }).then((res) => {
                   syncStatus(res.chrome);
-                  void refreshScreenshot();
+                  applyFrameBase64(res.frameBase64);
                 })
               }
               className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0"
@@ -418,7 +720,7 @@ export function ChromeConsole({
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="https://example.com"
+            placeholder="https://duckduckgo.com"
             aria-label="Browser URL"
             className="min-w-[200px] flex-1 rounded-lg border border-slate-700/80 bg-[#0B0F17] px-3.5 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
           />
@@ -432,25 +734,68 @@ export function ChromeConsole({
           </button>
         </form>
 
-        {feedback && (
-          <p className="mt-3 text-xs text-emerald-400">{feedback}</p>
-        )}
-        {errorMsg && (
-          <p className="mt-3 text-xs text-red-400">{errorMsg}</p>
-        )}
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+          <span>Quick open:</span>
+          {[
+            { label: 'DuckDuckGo', url: 'https://duckduckgo.com' },
+            { label: 'Wikipedia', url: 'https://en.wikipedia.org' },
+            { label: 'GitHub', url: 'https://github.com' },
+            { label: 'Example.com', url: 'https://example.com' },
+          ].map((item) => (
+            <button
+              key={item.url}
+              type="button"
+              disabled={busy}
+              onClick={() => void navigateToUrl(item.url)}
+              className="rounded-md border border-slate-800 bg-[#0B0F17] px-2.5 py-1 text-[11px] text-slate-300 transition-colors hover:border-slate-700 hover:text-white disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {feedback && <p className="mt-3 text-xs text-emerald-400">{feedback}</p>}
+        {errorMsg && <p className="mt-3 text-xs text-red-400">{errorMsg}</p>}
       </div>
 
-      {/* Live Viewport Frame */}
+      {/* Live Viewport Frame with Direct Click, Keyboard & Wheel Support */}
       <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#070A10]">
         {status?.running && frameUrl ? (
-          <div className="relative">
-            <img
-              ref={imgRef}
-              src={frameUrl}
-              alt={status.title || 'Live Chrome Viewport'}
-              onClick={(e) => void handleViewportClick(e)}
-              className="block w-full cursor-crosshair select-none object-contain"
-            />
+          <div>
+            <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0E1420] px-3.5 py-2 text-[11px] text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <Keyboard className={`h-3.5 w-3.5 ${viewportFocused ? 'text-blue-400' : 'text-slate-500'}`} />
+                <span>
+                  {viewportFocused
+                    ? 'Direct keyboard & scroll active — wheel/swipe scrolls only inside this browser'
+                    : 'Hover or click inside the viewport to scroll & type directly in Chrome'}
+                </span>
+              </span>
+              <span className="hidden sm:inline text-slate-500">1280 × 800</span>
+            </div>
+
+            <div
+              ref={viewportBoxRef}
+              tabIndex={0}
+              onFocus={() => setViewportFocused(true)}
+              onBlur={() => setViewportFocused(false)}
+              onKeyDown={(e) => void handleViewportKeyDown(e)}
+              onTouchStart={handleViewportTouchStart}
+              onTouchMove={handleViewportTouchMove}
+              onTouchEnd={handleViewportTouchEnd}
+              className={`relative overscroll-contain touch-none outline-none transition-shadow ${
+                viewportFocused ? 'ring-2 ring-inset ring-blue-500/60' : ''
+              }`}
+            >
+              <img
+                ref={imgRef}
+                src={frameUrl}
+                alt={status.title || 'Live Chrome Viewport'}
+                onClick={(e) => void handleViewportClick(e)}
+                draggable={false}
+                className="block w-full cursor-crosshair select-none object-contain"
+              />
+            </div>
           </div>
         ) : (
           <div className="flex min-h-[360px] flex-col items-center justify-center p-8 text-center">
@@ -464,24 +809,33 @@ export function ChromeConsole({
           </div>
         )}
 
-        {/* Remote Touch/Keyboard Bar for Any Device */}
+        {/* Remote Touch / Mobile Keyboard Bar */}
         {status?.running && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-[#131A26] p-3">
-            <form onSubmit={(e) => void handleTypeSubmit(e)} className="flex flex-1 items-center gap-2 min-w-[220px]">
+            <form onSubmit={(e) => void handleTypeSubmit(e)} className="flex flex-1 items-center gap-2 min-w-[240px]">
               <input
                 type="text"
                 value={typeInput}
                 onChange={(e) => setTypeInput(e.target.value)}
-                placeholder="Type text into focused page element..."
+                placeholder="Mobile/quick text input (click page field first)..."
                 aria-label="Type into remote browser"
                 className="flex-1 rounded-lg border border-slate-700/80 bg-[#0B0F17] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
               />
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
+                disabled={!typeInput}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>Send</span>
+              </button>
+              <button
+                type="button"
+                disabled={!typeInput}
+                onClick={() => void sendMobileText(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                <span>Send + Enter</span>
               </button>
             </form>
 

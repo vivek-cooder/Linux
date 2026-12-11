@@ -16,12 +16,14 @@ import {
   closeChromeTab,
   getChromeConsoleLogs,
   getChromeScreenshot,
+  getChromeScreenshotBase64,
   getChromeStatus,
   launchChrome,
   navigateChrome,
   openNewChromeTab,
   performChromeAction,
   saveChromeCaptureToWorkspace,
+  subscribeChromeFrames,
   switchChromeTab,
 } from './server/chromeManager.ts';
 import {
@@ -295,7 +297,9 @@ async function startServer(): Promise<void> {
   app.post('/api/chrome/launch', requireWorkstationAuth, async (_req: AuthenticatedRequest, res: Response) => {
     try {
       await launchChrome();
-      res.json({ chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ chrome, frameBase64 });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to launch Chrome.' });
     }
@@ -314,7 +318,9 @@ async function startServer(): Promise<void> {
     try {
       const url = typeof req.body?.url === 'string' ? req.body.url : '';
       await navigateChrome(url);
-      res.json({ chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ chrome, frameBase64 });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Navigation failed.' });
     }
@@ -334,10 +340,13 @@ async function startServer(): Promise<void> {
         y: req.body?.y,
         text: req.body?.text,
         key: req.body?.key,
+        pressEnter: Boolean(req.body?.pressEnter),
         deltaX: req.body?.deltaX,
         deltaY: req.body?.deltaY,
       });
-      res.json({ chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ chrome, frameBase64 });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Browser action failed.' });
     }
@@ -347,7 +356,9 @@ async function startServer(): Promise<void> {
     try {
       const url = typeof req.body?.url === 'string' && req.body.url.trim() ? req.body.url : undefined;
       const tab = await openNewChromeTab(url);
-      res.json({ tab, chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ tab, chrome, frameBase64 });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to open tab.' });
     }
@@ -357,7 +368,9 @@ async function startServer(): Promise<void> {
     try {
       const tabId = typeof req.body?.tabId === 'string' ? req.body.tabId : '';
       switchChromeTab(tabId);
-      res.json({ chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ chrome, frameBase64 });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to switch tab.' });
     }
@@ -366,7 +379,9 @@ async function startServer(): Promise<void> {
   app.delete('/api/chrome/tabs/:id', requireWorkstationAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       await closeChromeTab(String(req.params.id || ''));
-      res.json({ chrome: await getChromeStatus() });
+      const chrome = await getChromeStatus();
+      const frameBase64 = await getChromeScreenshotBase64(68).catch(() => undefined);
+      res.json({ chrome, frameBase64 });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to close tab.' });
     }
@@ -393,8 +408,54 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.get('/api/chrome/stream', requireWorkstationAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const unsubscribe = subscribeChromeFrames((b64) => {
+      if (closed || res.writableEnded || res.writableLength > 512 * 1024) {
+        return;
+      }
+      res.write(`event: frame\ndata: ${b64}\n\n`);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15_000);
+
+    req.on('close', () => {
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    });
+  });
+
   app.get('/api/chrome/console', requireWorkstationAuth, (_req: AuthenticatedRequest, res: Response) => {
     res.json({ logs: getChromeConsoleLogs() });
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: (err?: unknown) => void) => {
+    if (req.path.startsWith('/api')) {
+      const msg = err instanceof Error ? err.message : 'Internal server error.';
+      if (!res.headersSent) {
+        res.status(500).json({ error: msg });
+      }
+      return;
+    }
+    next(err);
   });
 
   // Vite dev middleware or production static assets
