@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NimbusLinux Cloud Workstation</title>
+    <meta name="description" content="Gated remote Linux workstation with live Chrome browser control, background script runner, and Google Drive storage sync." />
+    <meta property="og:title" content="NimbusLinux Cloud Workstation" />
+    <meta property="og:description" content="Gated remote Linux workstation with live Chrome browser control, background script runner, and Google Drive storage sync." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#0B0F17] text-slate-100 antialiased selection:bg-blue-500/30 selection:text-blue-100">
+    <div id="root">
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,sans-serif;background:#0B0F17;color:#e2e8f0;text-align:center;">
+        <div style="max-width:480px;padding:28px;border:1px solid #1e293b;border-radius:12px;background:#131A26;">
+          <h1 style="margin:0 0 10px;font-size:18px;font-weight:600;">NimbusLinux Cloud Workstation</h1>
+          <p style="margin:0;font-size:14px;line-height:1.6;color:#94a3b8;">
+            This app includes a Linux backend and Chrome runtime, so it cannot run as a static file in Live Server.
+            Press <strong>F5</strong> in VS Code (or run <code style="color:#93c5fd;">npm install && npm run dev</code>) and open <code style="color:#93c5fd;">http://localhost:3000</code>, or use your published Cloud Run URL.
+          </p>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

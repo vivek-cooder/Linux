@@ -1,0 +1,6 @@
+{
+  "name": "NimbusLinux Cloud Workstation",
+  "description": "Gated remote Linux workstation with live Chrome browser control, background script runner, and Google Drive storage sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
