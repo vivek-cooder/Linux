@@ -87,7 +87,9 @@ export default function App() {
     async (tokenOverride?: string | null, fallbackEmail?: string | null) => {
       try {
         const res = await apiFetch<{ user: VerifiedSessionUser; gate: GateInfo }>(
-          '/api/auth/session'
+          '/api/auth/session',
+          undefined,
+          45_000
         );
         setSessionUser(res.user);
         setGateInfo(res.gate);

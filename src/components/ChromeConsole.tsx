@@ -231,24 +231,79 @@ export function ChromeConsole({
     return () => window.clearInterval(timer);
   }, [showConsole, status?.running]);
 
+  const navigateToUrl = useCallback(
+    async (rawUrl: string) => {
+      const target = rawUrl.trim();
+      if (!target || busy) return;
+      setUrlInput(target);
+      setBusy(true);
+      setErrorMsg(null);
+      setFeedback(`Loading ${target}...`);
+      try {
+        const data = await apiFetch<ChromeActionResponse>(
+          '/api/chrome/navigate',
+          {
+            method: 'POST',
+            body: JSON.stringify({ url: target }),
+          },
+          45_000
+        );
+        syncStatus(data.chrome);
+        if (data.frameBase64) {
+          applyFrameBase64(data.frameBase64);
+        } else {
+          await refreshScreenshot();
+        }
+        setFeedback(null);
+      } catch (err) {
+        setFeedback(null);
+        setErrorMsg(err instanceof Error ? err.message : 'Navigation failed.');
+        void loadStatus();
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyFrameBase64, busy, loadStatus, refreshScreenshot, syncStatus]
+  );
+
   const handleLaunch = async () => {
     if (busy) return;
     setBusy(true);
     setErrorMsg(null);
-    setFeedback('Launching Chrome (English US · DuckDuckGo)...');
+    setFeedback('Starting Chrome inside Linux container...');
+    let launched = false;
     try {
-      const data = await apiFetch<ChromeActionResponse>('/api/chrome/launch', {
-        method: 'POST',
-      });
+      const data = await apiFetch<ChromeActionResponse>(
+        '/api/chrome/launch',
+        { method: 'POST' },
+        90_000
+      );
       syncStatus(data.chrome);
       if (data.frameBase64) {
         applyFrameBase64(data.frameBase64);
+      }
+      launched = true;
+      setFeedback('Chrome started · Opening DuckDuckGo...');
+      const navData = await apiFetch<ChromeActionResponse>(
+        '/api/chrome/navigate',
+        {
+          method: 'POST',
+          body: JSON.stringify({ url: 'https://duckduckgo.com' }),
+        },
+        45_000
+      );
+      syncStatus(navData.chrome);
+      if (navData.frameBase64) {
+        applyFrameBase64(navData.frameBase64);
       } else {
         await refreshScreenshot();
       }
-      setFeedback('Chrome browser started on DuckDuckGo (English US).');
+      setFeedback('Chrome ready on DuckDuckGo (English US).');
     } catch (err) {
       setFeedback(null);
+      if (launched) {
+        void loadStatus();
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to start Chrome.');
     } finally {
       setBusy(false);
@@ -272,41 +327,6 @@ export function ChromeConsole({
       setBusy(false);
     }
   };
-
-  const navigateToUrl = useCallback(
-    async (rawUrl: string) => {
-      const target = rawUrl.trim();
-      if (!target || busy) return;
-      setUrlInput(target);
-      setBusy(true);
-      setErrorMsg(null);
-      setFeedback(`Loading ${target}...`);
-      try {
-        const data = await apiFetch<ChromeActionResponse>(
-          '/api/chrome/navigate',
-          {
-            method: 'POST',
-            body: JSON.stringify({ url: target }),
-          },
-          30_000
-        );
-        syncStatus(data.chrome);
-        if (data.frameBase64) {
-          applyFrameBase64(data.frameBase64);
-        } else {
-          await refreshScreenshot();
-        }
-        setFeedback(null);
-      } catch (err) {
-        setFeedback(null);
-        setErrorMsg(err instanceof Error ? err.message : 'Navigation failed.');
-        void loadStatus();
-      } finally {
-        setBusy(false);
-      }
-    },
-    [applyFrameBase64, busy, loadStatus, refreshScreenshot, syncStatus]
-  );
 
   const handleNavigate = async (e: FormEvent) => {
     e.preventDefault();
@@ -666,16 +686,25 @@ export function ChromeConsole({
             ))}
             <button
               type="button"
+              disabled={busy}
               onClick={() =>
-                void apiFetch<ChromeActionResponse>('/api/chrome/tabs', {
-                  method: 'POST',
-                  body: JSON.stringify({}),
-                }).then((res) => {
-                  syncStatus(res.chrome);
-                  applyFrameBase64(res.frameBase64);
-                })
+                void apiFetch<ChromeActionResponse>(
+                  '/api/chrome/tabs',
+                  {
+                    method: 'POST',
+                    body: JSON.stringify({}),
+                  },
+                  35_000
+                )
+                  .then((res) => {
+                    syncStatus(res.chrome);
+                    applyFrameBase64(res.frameBase64);
+                  })
+                  .catch((err) => {
+                    setErrorMsg(err instanceof Error ? err.message : 'Failed to open tab.');
+                  })
               }
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap shrink-0"
               aria-label="Open new tab"
             >
               <Plus className="h-3.5 w-3.5" />

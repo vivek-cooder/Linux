@@ -238,7 +238,7 @@ async function createManagedTab(initialUrl?: string): Promise<ManagedTab> {
 
   if (initialUrl) {
     const safeUrl = validateBrowserUrl(initialUrl);
-    await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch((err) => {
+    await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 12_000 }).catch((err) => {
       pushConsole('warning', `Navigation warning: ${err instanceof Error ? err.message : String(err)}`);
     });
   } else {
@@ -410,6 +410,8 @@ export async function launchChrome(openDefaultHome = false): Promise<void> {
             headless: true,
             executablePath,
             userDataDir: profileDir,
+            timeout: 30_000,
+            protocolTimeout: 45_000,
             args: [
               '--no-sandbox',
               '--disable-setuid-sandbox',
@@ -420,11 +422,8 @@ export async function launchChrome(openDefaultHome = false): Promise<void> {
               '--mute-audio',
               '--lang=en-US',
               '--window-size=1280,800',
-              '--renderer-process-limit=2',
               '--disk-cache-size=33554432',
-              '--disable-background-networking',
               '--disable-breakpad',
-              '--disable-ipc-flooding-protection',
               '--js-flags=--max-old-space-size=256',
             ],
           });
@@ -558,32 +557,33 @@ export async function getChromeStatus(): Promise<{
     };
   }
 
-  const tabInfos: ChromeTabInfo[] = [];
-  for (const t of tabs) {
-    let title = 'Untitled';
-    let url = 'about:blank';
-    try {
-      url = t.page.url() || 'about:blank';
-      let titleTimer: ReturnType<typeof setTimeout> | undefined;
-      title =
-        (await Promise.race([
-          t.page.title(),
-          new Promise<string>((resolve) => {
-            titleTimer = setTimeout(() => resolve('Loading...'), 1500);
-          }),
-        ]).finally(() => {
-          if (titleTimer) clearTimeout(titleTimer);
-        })) || 'Untitled';
-    } catch {
-      // Page might be mid-navigation
-    }
-    tabInfos.push({
-      id: t.id,
-      title,
-      url,
-      active: t.id === activeTabId,
-    });
-  }
+  const tabInfos = await Promise.all(
+    tabs.map(async (t) => {
+      let title = 'Untitled';
+      let url = 'about:blank';
+      try {
+        url = t.page.url() || 'about:blank';
+        let titleTimer: ReturnType<typeof setTimeout> | undefined;
+        title =
+          (await Promise.race([
+            t.page.title(),
+            new Promise<string>((resolve) => {
+              titleTimer = setTimeout(() => resolve('Loading...'), 1000);
+            }),
+          ]).finally(() => {
+            if (titleTimer) clearTimeout(titleTimer);
+          })) || 'Untitled';
+      } catch {
+        // Page might be mid-navigation
+      }
+      return {
+        id: t.id,
+        title,
+        url,
+        active: t.id === activeTabId,
+      };
+    })
+  );
 
   const activeInfo = tabInfos.find((t) => t.active) || tabInfos[0];
   return {
@@ -618,7 +618,7 @@ function runSerialized<T>(task: () => Promise<T>): Promise<T> {
 async function capturePageJpeg(page: Page, quality: number): Promise<Buffer> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Screenshot timed out.')), 8000);
+    timer = setTimeout(() => reject(new Error('Screenshot timed out.')), 4500);
   });
   try {
     const raw = await Promise.race([
@@ -642,16 +642,16 @@ export async function navigateChrome(url: string): Promise<void> {
   await runSerialized(async () => {
     const page = await ensureActivePage();
     try {
-      await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+      await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 12_000 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes('timeout')) {
-        pushConsole('warning', `Page load exceeded 15s for ${safeUrl}; displaying current frame.`);
+        pushConsole('warning', `Page load exceeded 12s for ${safeUrl}; displaying current frame.`);
       } else {
         throw err;
       }
     }
-    await capturePageJpeg(page, 68).catch(() => {});
+    await capturePageJpeg(page, 64).catch(() => {});
   });
 }
 
