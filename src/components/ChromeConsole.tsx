@@ -767,6 +767,8 @@ export function ChromeConsole({
           <span>Quick open:</span>
           {[
             { label: 'DuckDuckGo', url: 'https://duckduckgo.com' },
+            { label: 'DDG Lite', url: 'https://lite.duckduckgo.com/lite/' },
+            { label: 'Bing', url: 'https://www.bing.com' },
             { label: 'Wikipedia', url: 'https://en.wikipedia.org' },
             { label: 'GitHub', url: 'https://github.com' },
             { label: 'Example.com', url: 'https://example.com' },

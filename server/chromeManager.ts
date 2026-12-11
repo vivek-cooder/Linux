@@ -214,14 +214,94 @@ function attachPageListeners(page: Page): void {
 
 async function configurePageDefaults(page: Page): Promise<void> {
   await page.setViewport(VIEWPORT);
+  const rawUa = await page.browser().userAgent().catch(() => '');
+  const cleanUa = (
+    rawUa ||
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  ).replace(/HeadlessChrome\//g, 'Chrome/');
+  const versionMatch = cleanUa.match(/Chrome\/((\d+)\.\d+\.\d+\.\d+)/);
+  const fullVersion = versionMatch?.[1] || '131.0.0.0';
+  const majorVersion = versionMatch?.[2] || '131';
+
+  await page.setUserAgent({
+    userAgent: cleanUa,
+    platform: 'Linux x86_64',
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Chromium', version: majorVersion },
+        { brand: 'Google Chrome', version: majorVersion },
+        { brand: 'Not;A=Brand', version: '24' },
+      ],
+      fullVersionList: [
+        { brand: 'Chromium', version: fullVersion },
+        { brand: 'Google Chrome', version: fullVersion },
+        { brand: 'Not;A=Brand', version: '24.0.0.0' },
+      ],
+      platform: 'Linux',
+      platformVersion: '6.1.0',
+      architecture: 'x86',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    },
+  });
   await page.setExtraHTTPHeaders({
     'Accept-Language': 'en-US,en;q=0.9',
   });
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(navigator, 'language', { get: () => 'en-US' });
     Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    const win = window as unknown as { chrome?: Record<string, unknown> };
+    if (!win.chrome) {
+      win.chrome = { runtime: {} };
+    }
   });
   attachPageListeners(page);
+}
+
+async function navigateWithFallback(page: Page, safeUrl: string): Promise<void> {
+  const tryGoto = async (target: string, timeoutMs = 14_000): Promise<{ ok: boolean; errMsg?: string }> => {
+    try {
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      if (page.url().startsWith('chrome-error://')) {
+        return { ok: false, errMsg: 'Site could not be reached.' };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('timeout') && !page.url().startsWith('chrome-error://')) {
+        pushConsole('warning', `Page load exceeded ${Math.round(timeoutMs / 1000)}s for ${target}; displaying current frame.`);
+        return { ok: true };
+      }
+      return { ok: false, errMsg: msg };
+    }
+  };
+
+  const primary = await tryGoto(safeUrl, 14_000);
+  if (primary.ok) return;
+
+  const parsed = new URL(safeUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'duckduckgo.com' || host === 'www.duckduckgo.com') {
+    const query = parsed.searchParams.get('q');
+    const liteUrl = query
+      ? `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`
+      : 'https://lite.duckduckgo.com/lite/';
+    pushConsole('warning', `Primary DuckDuckGo unreachable (${primary.errMsg}); trying DuckDuckGo Lite...`);
+    const liteRes = await tryGoto(liteUrl, 12_000);
+    if (liteRes.ok) return;
+
+    const bingUrl = query
+      ? `https://www.bing.com/search?q=${encodeURIComponent(query)}`
+      : 'https://www.bing.com';
+    pushConsole('warning', `DuckDuckGo Lite unreachable (${liteRes.errMsg}); falling back to Bing...`);
+    const bingRes = await tryGoto(bingUrl, 12_000);
+    if (bingRes.ok) return;
+  }
+
+  throw new Error(primary.errMsg || `Failed to load ${safeUrl}`);
 }
 
 async function createManagedTab(initialUrl?: string): Promise<ManagedTab> {
@@ -238,7 +318,7 @@ async function createManagedTab(initialUrl?: string): Promise<ManagedTab> {
 
   if (initialUrl) {
     const safeUrl = validateBrowserUrl(initialUrl);
-    await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 12_000 }).catch((err) => {
+    await navigateWithFallback(page, safeUrl).catch((err) => {
       pushConsole('warning', `Navigation warning: ${err instanceof Error ? err.message : String(err)}`);
     });
   } else {
@@ -422,6 +502,8 @@ export async function launchChrome(openDefaultHome = false): Promise<void> {
               '--mute-audio',
               '--lang=en-US',
               '--window-size=1280,800',
+              '--disable-blink-features=AutomationControlled',
+              '--disable-features=DnsOverHttps',
               '--disk-cache-size=33554432',
               '--disable-breakpad',
               '--js-flags=--max-old-space-size=256',
@@ -641,16 +723,7 @@ export async function navigateChrome(url: string): Promise<void> {
   const safeUrl = validateBrowserUrl(url);
   await runSerialized(async () => {
     const page = await ensureActivePage();
-    try {
-      await page.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 12_000 });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes('timeout')) {
-        pushConsole('warning', `Page load exceeded 12s for ${safeUrl}; displaying current frame.`);
-      } else {
-        throw err;
-      }
-    }
+    await navigateWithFallback(page, safeUrl);
     await capturePageJpeg(page, 64).catch(() => {});
   });
 }
